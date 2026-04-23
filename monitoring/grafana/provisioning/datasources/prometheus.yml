@@ -1,10 +1,16 @@
-# Grafana auto-provisions this data source on first startup.
+# Grafana auto-provisions this datasource on first startup.
+# Mimir exposes a Prometheus-compatible query API at /prometheus.
 apiVersion: 1
 
 datasources:
-  - name: Prometheus
+  - name: Mimir
     type: prometheus
     access: proxy
-    url: http://prometheus:9090
+    url: http://mimir:9009/prometheus
     isDefault: true
     editable: false
+    jsonData:
+      # Tell Grafana this is a Mimir/Cortex endpoint so it can use
+      # Mimir-specific features (ruler API, tenant headers, etc.)
+      prometheusType: Mimir
+      httpMethod: POST

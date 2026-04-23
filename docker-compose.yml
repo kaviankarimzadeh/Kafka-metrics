@@ -1,5 +1,5 @@
 # ==============================================================================
-# Apache Kafka 4.x — 3-Broker KRaft Cluster + Monitoring Stack
+# Apache Kafka 4.x — 3-Broker KRaft Cluster + Grafana LGTM-lite Stack
 #
 # Architecture:
 #   - No ZooKeeper (removed in Kafka 4.0)
@@ -16,13 +16,19 @@
 #   kafka2: 9094 (external)  | 29093 (controller, debug only)
 #   kafka3: 9096 (external)  | 39093 (controller, debug only)
 #
-# Monitoring:
-#   JMX exporter Java agent runs inside each broker on port 7071 (INTERNAL).
-#   The JAR lives in ./jmx-exporter/ (bind-mounted read-only into each broker).
-#   Prometheus scrapes kafka1:7071, kafka2:7071, kafka3:7071 every 10s.
-#   kafka-exporter (port 9308) provides consumer group lag metrics.
-#   Grafana is pre-wired to Prometheus; import dashboard ID 7589 or 721.
-#   Kafka UI shows live broker/topic state at http://localhost:8080.
+# Monitoring pipeline:
+#
+#   JMX agent (:7071 per broker) ──►┐
+#                                   │  Grafana Alloy
+#   prometheus.exporter.kafka ──────┘  (scrapes + remote_write)
+#          │
+#          ▼
+#   Grafana Mimir (:9009)   — long-term metrics storage
+#          │
+#          ▼
+#   Grafana (:3000)         — dashboards (Mimir as datasource)
+#
+#   Kafka UI (:8080)        — topic / consumer management
 #
 # Key rule: KAFKA_CONTROLLER_QUORUM_VOTERS references container-internal ports
 #           (always :9093), because KRaft traffic never leaves the Docker network.
@@ -30,13 +36,12 @@
 # Usage:
 #   docker compose up -d
 #   docker compose ps
-#   docker compose logs -f kafka1
+#   docker compose logs -f alloy
 #   docker compose down -v   # removes volumes too
 # ==============================================================================
 
 # ---------------------------------------------------------------------------
 # Re-usable broker environment fragment — avoids copy-paste across 3 brokers.
-# Merge in broker-specific overrides (NODE_ID, LISTENERS, ADVERTISED).
 # ---------------------------------------------------------------------------
 x-kafka-common-env: &kafka-common-env
   KAFKA_PROCESS_ROLES: broker,controller
@@ -44,14 +49,11 @@ x-kafka-common-env: &kafka-common-env
   KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
   KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
 
-  # KRaft quorum — uses container-internal hostnames and the fixed :9093 port.
-  # This must be byte-for-byte identical on all three brokers.
+  # KRaft quorum — must be byte-for-byte identical on all three brokers.
   KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
   CLUSTER_ID: ${KAFKA_CLUSTER_ID}
 
-  # Replication & durability:
-  #   RF=3 → every partition exists on all 3 brokers
-  #   min.insync.replicas=2 → write committed only when 2/3 replicas ack
+  # Replication & durability
   KAFKA_DEFAULT_REPLICATION_FACTOR: 3
   KAFKA_MIN_INSYNC_REPLICAS: 2
   KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
@@ -67,9 +69,8 @@ x-kafka-common-env: &kafka-common-env
   KAFKA_HEAP_OPTS: "${KAFKA_HEAP_OPTS:--Xms1G -Xmx1G}"
   KAFKA_JVM_PERFORMANCE_OPTS: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35"
 
-  # JMX exporter Java agent — attaches to the broker JVM at startup.
-  # Opens an HTTP /metrics endpoint on port 7071 (inside Docker network only).
-  # The JAR + config are bind-mounted from ./jmx-exporter/ (read-only).
+  # JMX exporter Java agent — opens /metrics on port 7071 (internal only).
+  # Alloy scrapes this; it is NOT mapped to the host.
   KAFKA_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent-${JMX_EXPORTER_VERSION:-1.5.0}.jar=7071:/opt/jmx-exporter/kafka-broker.yml"
 
 services:
@@ -84,7 +85,7 @@ services:
     restart: unless-stopped
     ports:
       - "9092:9092"     # EXTERNAL: host clients → broker 1
-      - "19093:9093"    # CONTROLLER: exposed for debugging only
+      - "19093:9093"    # CONTROLLER: debug only
     environment:
       <<: *kafka-common-env
       KAFKA_NODE_ID: 1
@@ -96,7 +97,7 @@ services:
     networks:
       - kafka-net
     healthcheck:
-      # Unset KAFKA_OPTS so the healthcheck tool doesn't try to load the javaagent.
+      # Unset KAFKA_OPTS so the healthcheck CLI tool doesn't try to bind port 7071.
       test: ["CMD-SHELL", "KAFKA_OPTS='' /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
       interval: 15s
       timeout: 10s
@@ -112,8 +113,8 @@ services:
     hostname: kafka2
     restart: unless-stopped
     ports:
-      - "9094:9092"     # EXTERNAL: host 9094 → container EXTERNAL 9092
-      - "29093:9093"    # CONTROLLER: host 29093 → container CONTROLLER 9093
+      - "9094:9092"
+      - "29093:9093"
     environment:
       <<: *kafka-common-env
       KAFKA_NODE_ID: 2
@@ -140,8 +141,8 @@ services:
     hostname: kafka3
     restart: unless-stopped
     ports:
-      - "9096:9092"     # EXTERNAL: host 9096 → container EXTERNAL 9092
-      - "39093:9093"    # CONTROLLER: host 39093 → container CONTROLLER 9093
+      - "9096:9092"
+      - "39093:9093"
     environment:
       <<: *kafka-common-env
       KAFKA_NODE_ID: 3
@@ -160,52 +161,6 @@ services:
       start_period: 30s
 
   # ----------------------------------------------------------------------------
-  # kafka-exporter — consumer group lag + topic/partition metrics
-  #
-  # The JMX exporter cannot see consumer lag; it only has broker-side JMX MBeans.
-  # kafka-exporter connects as a Kafka client, reads the __consumer_offsets topic,
-  # and exposes per-group, per-topic, per-partition lag on port 9308.
-  #
-  # Key metrics:
-  #   kafka_consumergroup_lag              — lag per partition
-  #   kafka_consumergroup_lag_sum          — total lag per group+topic
-  #   kafka_consumergroup_current_offset   — current consumer offset
-  #   kafka_topic_partition_current_offset — latest offset on broker side
-  # ----------------------------------------------------------------------------
-  kafka-exporter:
-    image: ${KAFKA_EXPORTER_IMAGE:-danielqsj/kafka-exporter:latest}
-    container_name: kafka-exporter
-    restart: unless-stopped
-    ports:
-      - "9308:9308"
-    command:
-      # Point at all three brokers via the INTERNAL listener.
-      - "--kafka.server=kafka1:29092"
-      - "--kafka.server=kafka2:29092"
-      - "--kafka.server=kafka3:29092"
-      # Include consumer groups whose offset is committed (non-negative).
-      - "--group.filter=.*"
-      # Kafka version hint — avoids version negotiation delay on startup.
-      - "--kafka.version=3.0.0"
-      # Log level (set to debug for troubleshooting)
-      - "--log.level=warn"
-    depends_on:
-      kafka1:
-        condition: service_healthy
-      kafka2:
-        condition: service_healthy
-      kafka3:
-        condition: service_healthy
-    networks:
-      - kafka-net
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:9308/metrics > /dev/null 2>&1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
-
-  # ----------------------------------------------------------------------------
   # Kafka UI — web-based management console
   # Access at http://localhost:8080
   # ----------------------------------------------------------------------------
@@ -218,7 +173,6 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:29092,kafka2:29092,kafka3:29092
-      # Wire Kafka UI to the JMX exporter metrics for in-UI broker charts
       KAFKA_CLUSTERS_0_METRICS_PORT: 7071
       KAFKA_CLUSTERS_0_METRICS_TYPE: PROMETHEUS
     depends_on:
@@ -232,24 +186,60 @@ services:
       - kafka-net
 
   # ----------------------------------------------------------------------------
-  # Prometheus — scrapes JMX exporter on all brokers every 10s
-  # Access at http://localhost:9090
+  # Grafana Mimir — long-term metrics storage (monolithic / single-process mode)
+  #
+  # Alloy remote_write → Mimir :9009/api/v1/push
+  # Grafana queries    → Mimir :9009/prometheus
+  #
+  # Access at http://localhost:9009
   # ----------------------------------------------------------------------------
-  prometheus:
-    image: ${PROMETHEUS_IMAGE:-prom/prometheus:latest}
-    container_name: prometheus
+  mimir:
+    image: ${MIMIR_IMAGE:-grafana/mimir:latest}
+    container_name: mimir
+    hostname: mimir
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "9009:9009"
     command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.path=/prometheus"
-      - "--storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}"
-      - "--web.enable-lifecycle"   # Allows POST /-/reload to hot-reload config
+      - "--config.file=/etc/mimir/mimir.yml"
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./monitoring/alerts:/etc/prometheus/alerts:ro
-      - prometheus-data:/prometheus
+      - ./mimir/mimir.yml:/etc/mimir/mimir.yml:ro
+      - mimir-data:/data
+    networks:
+      - kafka-net
+    healthcheck:
+      # Mimir is a distroless image (no shell). Use wget from the mimir binary
+      # isn't available either, so we use the /ready HTTP endpoint via /proc/net
+      # trick — instead, just disable the healthcheck and let Alloy retry on its own.
+      # Alloy's remote_write has built-in retry/backoff so it handles Mimir not yet ready.
+      disable: true
+
+  # ----------------------------------------------------------------------------
+  # Grafana Alloy — metrics collection agent
+  #
+  # Replaces both Prometheus and the standalone kafka-exporter container.
+  # Inside Alloy's config (alloy/config.alloy):
+  #   - prometheus.scrape        → scrapes JMX :7071 on all 3 brokers
+  #   - prometheus.exporter.kafka → embedded kafka_exporter (consumer lag)
+  #   - prometheus.remote_write  → pushes all metrics to Mimir
+  #
+  # Alloy UI at http://localhost:12345 (component graph + debug)
+  # ----------------------------------------------------------------------------
+  alloy:
+    image: ${ALLOY_IMAGE:-grafana/alloy:latest}
+    container_name: alloy
+    hostname: alloy
+    restart: unless-stopped
+    ports:
+      - "12345:12345"   # Alloy web UI
+    command:
+      - "run"
+      - "--server.http.listen-addr=0.0.0.0:12345"
+      - "--storage.path=/var/lib/alloy"
+      - "/etc/alloy/config.alloy"
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy-data:/var/lib/alloy
     depends_on:
       kafka1:
         condition: service_healthy
@@ -257,14 +247,20 @@ services:
         condition: service_healthy
       kafka3:
         condition: service_healthy
+      mimir:
+        # Mimir is distroless (no shell) so healthcheck is disabled.
+        # Alloy's remote_write has exponential backoff — it retries until Mimir is ready.
+        condition: service_started
     networks:
       - kafka-net
 
   # ----------------------------------------------------------------------------
-  # Grafana — dashboards and alerting UI
+  # Grafana — dashboards
   # Access at http://localhost:3000  (admin / admin on first login)
+  #
+  # Datasource: Mimir via http://mimir:9009/prometheus (auto-provisioned)
   # Recommended dashboards to import:
-  #   - ID 7589 — "Kafka Exporter Overview" (works with JMX exporter)
+  #   - ID 7589 — "Kafka Exporter Overview"
   #   - ID 721  — "Kafka Overview"
   # ----------------------------------------------------------------------------
   grafana:
@@ -280,7 +276,8 @@ services:
       - grafana-data:/var/lib/grafana
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
     depends_on:
-      - prometheus
+      mimir:
+        condition: service_started
     networks:
       - kafka-net
 
@@ -291,7 +288,8 @@ volumes:
   kafka1-data:
   kafka2-data:
   kafka3-data:
-  prometheus-data:
+  mimir-data:
+  alloy-data:
   grafana-data:
 
 # ==============================================================================

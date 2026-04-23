@@ -83,10 +83,14 @@ groups:
   - name: kafka_consumer_lag
     rules:
 
+      # NOTE: Alloy's embedded prometheus.exporter.kafka uses the metric name
+      # kafka_consumergroup_uncommitted_offsets (not kafka_consumergroup_lag).
+      # This is the newer naming convention from the kafka_exporter library.
+
       - alert: KafkaConsumerLagHigh
-        # Total lag across all partitions for a consumer group + topic pair.
+        # Total uncommitted offsets across all partitions for a consumer group + topic.
         # Adjust the threshold (10000) to match your expected throughput.
-        expr: sum(kafka_consumergroup_lag) by (consumergroup, topic) > 10000
+        expr: sum(kafka_consumergroup_uncommitted_offsets) by (consumergroup, topic) > 10000
         for: 10m
         labels:
           severity: warning
@@ -98,7 +102,7 @@ groups:
             Consumers may be too slow or have stopped.
 
       - alert: KafkaConsumerLagCritical
-        expr: sum(kafka_consumergroup_lag) by (consumergroup, topic) > 100000
+        expr: sum(kafka_consumergroup_uncommitted_offsets) by (consumergroup, topic) > 100000
         for: 5m
         labels:
           severity: critical
@@ -126,11 +130,11 @@ groups:
             on topic {{ $labels.topic }} partition {{ $labels.partition }} in 15 minutes,
             while the broker offset continues to grow. The consumer may be stuck or dead.
 
-      - alert: KafkaExporterDown
-        expr: up{job="kafka-exporter"} == 0
+      - alert: KafkaAlloyDown
+        expr: up{job="kafka-consumer-lag"} == 0
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "kafka-exporter is down"
-          description: "Consumer lag metrics are unavailable. kafka-exporter cannot be scraped."
+          summary: "Alloy kafka exporter is down"
+          description: "Consumer lag metrics are unavailable. Alloy's prometheus.exporter.kafka cannot be scraped."

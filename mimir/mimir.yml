@@ -1,0 +1,78 @@
+# ==============================================================================
+# Grafana Mimir — single-process (monolithic) mode
+#
+# Mimir runs all components in a single process, which is ideal for local dev
+# and small setups. For production, run components separately (distributor,
+# ingester, querier, compactor, ruler, store-gateway).
+#
+# Data is stored locally on disk (filesystem backend).
+# Access: http://localhost:9009
+# ==============================================================================
+
+# Run all components together in one process.
+target: all
+
+# Enable blocks storage on local filesystem.
+blocks_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/blocks
+  tsdb:
+    dir: /data/tsdb
+
+# Ingester — receives remote_write pushes from Alloy.
+ingester:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: memberlist
+    replication_factor: 1   # Single node — no replication needed
+
+# Distributor — routes incoming samples to ingesters.
+distributor:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: memberlist
+
+# Ring membership via memberlist (gossip protocol, no external coordinator).
+memberlist:
+  join_members: []           # Single node — no peers
+
+# Compactor — merges and compacts TSDB blocks in the background.
+compactor:
+  data_dir: /data/compactor
+
+# Store-gateway — serves historical blocks to queriers.
+store_gateway:
+  sharding_ring:
+    replication_factor: 1
+
+# Alertmanager storage (filesystem).
+alertmanager_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/alertmanager
+
+# Ruler storage (filesystem) — stores recording/alerting rules.
+ruler_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/ruler
+
+# Disable multitenancy for simplicity (single "anonymous" tenant).
+# In production, set this to true and send X-Scope-OrgID headers.
+multitenancy_enabled: false
+
+# Limits — relaxed for local development.
+limits:
+  # Accept out-of-order samples (useful when brokers restart and timestamps shift).
+  out_of_order_time_window: 10m
+  # Max retention — 0 means unlimited (use compactor block retention instead).
+  compactor_blocks_retention_period: 0
+
+# HTTP server — Alloy pushes to :9009/api/v1/push
+# Grafana queries :9009/prometheus
+server:
+  http_listen_port: 9009
+  log_level: warn

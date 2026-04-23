@@ -1,0 +1,132 @@
+// ==============================================================================
+// Grafana Alloy — Kafka metrics collection pipeline
+//
+// Pipeline overview:
+//
+//   [JMX exporter on each broker :7071]
+//          │
+//          ▼
+//   prometheus.scrape "kafka_jmx"          — scrapes broker metrics every 10s
+//          │
+//          ▼
+//   prometheus.relabel "kafka_jmx"         — adds cluster label
+//          │
+//          └──────────────────────────────────┐
+//                                             ▼
+//   prometheus.exporter.kafka "lag"        — embedded kafka_exporter (consumer lag)
+//          │
+//          ▼
+//   prometheus.scrape "kafka_lag"          — scrapes exporter every 15s
+//          │
+//          ▼
+//   prometheus.relabel "kafka_lag"         — adds cluster label
+//          │
+//          └──────────────────────────────────┘
+//                                             │
+//                                             ▼
+//                                   prometheus.remote_write "mimir"
+//                                             │
+//                                             ▼
+//                                   Mimir (http://mimir:9009/api/v1/push)
+//
+// ==============================================================================
+
+// ------------------------------------------------------------------------------
+// 1. Scrape broker JMX metrics (three separate /metrics endpoints on port 7071)
+// ------------------------------------------------------------------------------
+prometheus.scrape "kafka_jmx" {
+  targets = [
+    {"__address__" = "kafka1:7071", "broker" = "kafka1"},
+    {"__address__" = "kafka2:7071", "broker" = "kafka2"},
+    {"__address__" = "kafka3:7071", "broker" = "kafka3"},
+  ]
+
+  scrape_interval = "10s"
+  scrape_timeout  = "8s"
+  metrics_path    = "/metrics"
+
+  forward_to = [prometheus.relabel.kafka_jmx.receiver]
+}
+
+// Add a cluster label to every broker JMX metric.
+prometheus.relabel "kafka_jmx" {
+  forward_to = [prometheus.remote_write.mimir.receiver]
+
+  rule {
+    target_label = "cluster"
+    replacement  = "local"
+  }
+
+  rule {
+    target_label = "job"
+    replacement  = "kafka-jmx"
+  }
+}
+
+// ------------------------------------------------------------------------------
+// 2. Embedded kafka_exporter — consumer group lag + topic/partition offsets
+//    This replaces the standalone danielqsj/kafka-exporter container.
+//    Uses the INTERNAL listener so all three brokers are reachable within the
+//    Docker network.
+// ------------------------------------------------------------------------------
+prometheus.exporter.kafka "lag" {
+  kafka_uris            = ["kafka1:29092", "kafka2:29092", "kafka3:29092"]
+  kafka_version         = "3.0.0"
+  kafka_cluster_name    = "local"
+
+  // When kafka_uris has more than one entry, instance must be set explicitly.
+  // (Alloy cannot auto-derive a single instance label from multiple brokers.)
+  instance              = "kafka-cluster-local"
+
+  // Monitor all consumer groups and topics.
+  groups_filter_regex   = ".*"
+  groups_exclude_regex  = "^$"
+  topics_filter_regex   = ".*"
+  topics_exclude_regex  = "^$"
+
+  metadata_refresh_interval = "1m"
+
+  // Disable per-scrape concurrency on small clusters to reduce broker load.
+  allow_concurrency = false
+}
+
+prometheus.scrape "kafka_lag" {
+  targets         = prometheus.exporter.kafka.lag.targets
+  scrape_interval = "15s"
+  scrape_timeout  = "10s"
+
+  forward_to = [prometheus.relabel.kafka_lag.receiver]
+}
+
+// Add cluster + job labels to consumer lag metrics.
+prometheus.relabel "kafka_lag" {
+  forward_to = [prometheus.remote_write.mimir.receiver]
+
+  rule {
+    target_label = "cluster"
+    replacement  = "local"
+  }
+
+  rule {
+    target_label = "job"
+    replacement  = "kafka-consumer-lag"
+  }
+}
+
+// ------------------------------------------------------------------------------
+// 3. Remote-write everything to Mimir
+//    Mimir's remote_write endpoint is the standard Prometheus-compatible path.
+// ------------------------------------------------------------------------------
+prometheus.remote_write "mimir" {
+  endpoint {
+    url = "http://mimir:9009/api/v1/push"
+
+    // Queue settings — tune for throughput vs. memory trade-off.
+    queue_config {
+      max_samples_per_send = 2000
+      batch_send_deadline  = "5s"
+      min_backoff          = "30ms"
+      max_backoff          = "5s"
+    }
+  }
+}
