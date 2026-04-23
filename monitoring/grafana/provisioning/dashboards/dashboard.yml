@@ -1,0 +1,10 @@
+# Tells Grafana to load dashboards from this directory.
+apiVersion: 1
+
+providers:
+  - name: kafka-dashboards
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

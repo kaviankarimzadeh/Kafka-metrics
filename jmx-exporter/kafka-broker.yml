@@ -1,0 +1,163 @@
+# ==============================================================================
+# Prometheus JMX Exporter — Kafka Broker configuration
+#
+# Based on the official example from:
+#   https://github.com/prometheus/jmx_exporter/blob/main/examples/kafka-2_0_0.yml
+#
+# The JMX exporter runs as a Java agent inside each broker's JVM. It translates
+# JMX MBeans into Prometheus-compatible /metrics output, scraped by Prometheus.
+#
+# Metric port: 7071 (configured via KAFKA_OPTS in docker-compose.yml)
+# ==============================================================================
+
+lowercaseOutputName: true
+
+rules:
+
+  # ============================================================================
+  # Special cases — topic + partition labeled metrics
+  # ============================================================================
+
+  - pattern: "kafka.server<type=(.+), name=(.+), clientId=(.+), topic=(.+), partition=(.*)><>Value"
+    name: kafka_server_$1_$2
+    type: GAUGE
+    labels:
+      clientId: "$3"
+      topic: "$4"
+      partition: "$5"
+
+  - pattern: "kafka.server<type=(.+), name=(.+), clientId=(.+), brokerHost=(.+), brokerPort=(.+)><>Value"
+    name: kafka_server_$1_$2
+    type: GAUGE
+    labels:
+      clientId: "$3"
+      broker: "$4:$5"
+
+  - pattern: "kafka.coordinator.(\\w+)<type=(.+), name=(.+)><>Value"
+    name: kafka_coordinator_$1_$2_$3
+    type: GAUGE
+
+  # ============================================================================
+  # Generic per-second counters — 0, 1, or 2 label key/value pairs
+  # ============================================================================
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+), (.+)=(.+)><>Count"
+    name: kafka_$1_$2_$3_total
+    type: COUNTER
+    labels:
+      "$4": "$5"
+      "$6": "$7"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+)><>Count"
+    name: kafka_$1_$2_$3_total
+    type: COUNTER
+    labels:
+      "$4": "$5"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+)><>Count"
+    name: kafka_$1_$2_$3_total
+    type: COUNTER
+
+  # ============================================================================
+  # Quota-specific rules
+  # ============================================================================
+
+  - pattern: "kafka.server<type=(.+), user=(.+), client-id=(.+)><>([a-z-]+)"
+    name: kafka_server_quota_$4
+    type: GAUGE
+    labels:
+      resource: "$1"
+      user: "$2"
+      clientId: "$3"
+
+  - pattern: "kafka.server<type=(.+), client-id=(.+)><>([a-z-]+)"
+    name: kafka_server_quota_$3
+    type: GAUGE
+    labels:
+      resource: "$1"
+      clientId: "$2"
+
+  - pattern: "kafka.server<type=(.+), user=(.+)><>([a-z-]+)"
+    name: kafka_server_quota_$3
+    type: GAUGE
+    labels:
+      resource: "$1"
+      user: "$2"
+
+  # ============================================================================
+  # Generic gauges — 0, 1, or 2 label key/value pairs
+  # ============================================================================
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+), (.+)=(.+)><>Value"
+    name: kafka_$1_$2_$3
+    type: GAUGE
+    labels:
+      "$4": "$5"
+      "$6": "$7"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+)><>Value"
+    name: kafka_$1_$2_$3
+    type: GAUGE
+    labels:
+      "$4": "$5"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+)><>Value"
+    name: kafka_$1_$2_$3
+    type: GAUGE
+
+  # ============================================================================
+  # Histogram → Summary emulation
+  # (Count + percentiles; _sum is not available via JMX)
+  # ============================================================================
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+), (.+)=(.+)><>Count"
+    name: kafka_$1_$2_$3_count
+    type: COUNTER
+    labels:
+      "$4": "$5"
+      "$6": "$7"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+), (.+)=(.+)><>(\\d+)thPercentile"
+    name: kafka_$1_$2_$3
+    type: GAUGE
+    labels:
+      "$4": "$5"
+      "$6": "$7"
+      quantile: "0.$8"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+)><>Count"
+    name: kafka_$1_$2_$3_count
+    type: COUNTER
+    labels:
+      "$4": "$5"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+)><>(\\d+)thPercentile"
+    name: kafka_$1_$2_$3
+    type: GAUGE
+    labels:
+      "$4": "$5"
+      quantile: "0.$6"
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+)><>Count"
+    name: kafka_$1_$2_$3_count
+    type: COUNTER
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+)><>(\\d+)thPercentile"
+    name: kafka_$1_$2_$3
+    type: GAUGE
+    labels:
+      quantile: "0.$4"
+
+  # ============================================================================
+  # MeanRate / Percent gauges
+  # ============================================================================
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+)><>MeanRate"
+    name: kafka_$1_$2_$3_percent
+    type: GAUGE
+
+  - pattern: "kafka.(\\w+)<type=(.+), name=(.+), (.+)=(.+)><>Value"
+    name: kafka_$1_$2_$3_percent
+    type: GAUGE
+    labels:
+      "$4": "$5"

@@ -1,0 +1,12 @@
+# Local data directories (if you ever switch to bind-mounts)
+kafka1-data/
+kafka2-data/
+kafka3-data/
+
+# JMX exporter JAR — binary, not committed to git.
+# Download with: make download-jmx-exporter  (see README)
+jmx-exporter/*.jar
+
+# Don't commit secrets or local env overrides
+.env.local
+.env.*.local

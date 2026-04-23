@@ -1,0 +1,136 @@
+# ==============================================================================
+# Kafka alerting rules for Prometheus
+# ==============================================================================
+
+groups:
+  - name: kafka_cluster
+    rules:
+
+      # ---- Controller health ----
+
+      - alert: KafkaNoActiveController
+        expr: sum(kafka_controller_kafkacontroller_activecontrollercount_value) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No active Kafka controller"
+          description: "The Kafka cluster has no active KRaft controller. Cluster is in a degraded state."
+
+      # ---- Replication health ----
+
+      - alert: KafkaUnderReplicatedPartitions
+        expr: sum(kafka_server_replicamanager_underreplicatedpartitions_value) by (broker) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Under-replicated partitions on {{ $labels.broker }}"
+          description: "{{ $labels.broker }} has {{ $value }} under-replicated partitions for more than 5 minutes. A broker may be down or lagging."
+
+      - alert: KafkaOfflinePartitions
+        expr: sum(kafka_controller_kafkacontroller_offlinepartitionscount_value) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Offline partitions detected"
+          description: "{{ $value }} partitions are offline and unavailable for reads/writes."
+
+      - alert: KafkaISRShrink
+        expr: rate(kafka_server_replicamanager_isrshrinks_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ISR shrinking on {{ $labels.broker }}"
+          description: "In-Sync Replica set is shrinking on {{ $labels.broker }}. A replica is falling behind."
+
+      # ---- Request latency ----
+
+      - alert: KafkaProduceLatencyHigh
+        expr: kafka_network_requestmetrics_totaltimems_99thpercentile{request="Produce"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High produce latency on {{ $labels.broker }}"
+          description: "99th percentile produce latency is {{ $value }}ms (>1s) on {{ $labels.broker }}."
+
+      - alert: KafkaFetchLatencyHigh
+        expr: kafka_network_requestmetrics_totaltimems_99thpercentile{request="FetchConsumer"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High fetch latency on {{ $labels.broker }}"
+          description: "99th percentile fetch latency is {{ $value }}ms (>1s) on {{ $labels.broker }}."
+
+      # ---- Broker availability ----
+
+      - alert: KafkaBrokerDown
+        expr: up{job="kafka"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka broker {{ $labels.broker }} is down"
+          description: "Prometheus cannot scrape JMX metrics from {{ $labels.broker }}. The broker may have crashed."
+
+  # ============================================================================
+  # Consumer lag alerts (sourced from kafka-exporter, not JMX)
+  # ============================================================================
+  - name: kafka_consumer_lag
+    rules:
+
+      - alert: KafkaConsumerLagHigh
+        # Total lag across all partitions for a consumer group + topic pair.
+        # Adjust the threshold (10000) to match your expected throughput.
+        expr: sum(kafka_consumergroup_lag) by (consumergroup, topic) > 10000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High consumer lag: {{ $labels.consumergroup }} on {{ $labels.topic }}"
+          description: >
+            Consumer group {{ $labels.consumergroup }} is {{ $value }} messages behind
+            on topic {{ $labels.topic }} for more than 10 minutes.
+            Consumers may be too slow or have stopped.
+
+      - alert: KafkaConsumerLagCritical
+        expr: sum(kafka_consumergroup_lag) by (consumergroup, topic) > 100000
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical consumer lag: {{ $labels.consumergroup }} on {{ $labels.topic }}"
+          description: >
+            Consumer group {{ $labels.consumergroup }} is {{ $value }} messages behind
+            on topic {{ $labels.topic }} — exceeds critical threshold of 100k.
+            Investigate consumer health immediately.
+
+      - alert: KafkaConsumerGroupNotConsuming
+        # Detects a consumer group whose offset has not advanced for 15 minutes
+        # despite new messages being produced (partition offset is growing).
+        expr: |
+          increase(kafka_consumergroup_current_offset[15m]) == 0
+          and
+          increase(kafka_topic_partition_current_offset[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer group {{ $labels.consumergroup }} has stalled on {{ $labels.topic }}"
+          description: >
+            Consumer group {{ $labels.consumergroup }} has not committed any offsets
+            on topic {{ $labels.topic }} partition {{ $labels.partition }} in 15 minutes,
+            while the broker offset continues to grow. The consumer may be stuck or dead.
+
+      - alert: KafkaExporterDown
+        expr: up{job="kafka-exporter"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kafka-exporter is down"
+          description: "Consumer lag metrics are unavailable. kafka-exporter cannot be scraped."
