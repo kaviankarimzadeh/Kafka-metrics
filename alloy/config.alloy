@@ -3,36 +3,46 @@
 //
 // Pipeline overview:
 //
-//   [JMX exporter on each broker :7071]
+//   [JMX agent :7071 per broker]
 //          │
 //          ▼
-//   prometheus.scrape "kafka_jmx"          — scrapes broker metrics every 10s
+//   prometheus.scrape "kafka_jmx"              — broker metrics every 10s
+//   prometheus.relabel "kafka_jmx"             — adds cluster/job labels
 //          │
 //          ▼
-//   prometheus.relabel "kafka_jmx"         — adds cluster label
-//          │
-//          └──────────────────────────────────┐
-//                                             ▼
-//   prometheus.exporter.kafka "lag"        — embedded kafka_exporter (consumer lag)
+//   prometheus.exporter.kafka "lag"            — embedded kafka_exporter
+//   prometheus.scrape "kafka_lag"              — consumer lag every 15s
+//   prometheus.relabel "kafka_lag"             — adds cluster/job labels
 //          │
 //          ▼
-//   prometheus.scrape "kafka_lag"          — scrapes exporter every 15s
+//   prometheus.exporter.blackbox "kafka_cert"  — TCP + TLS cert probes
+//   discovery.relabel "kafka_cert"             — set instance = target address
+//   prometheus.scrape "kafka_cert"             — probes every 60s
+//   prometheus.relabel "kafka_cert"            — adds cluster/job labels
 //          │
-//          ▼
-//   prometheus.relabel "kafka_lag"         — adds cluster label
-//          │
-//          └──────────────────────────────────┘
-//                                             │
-//                                             ▼
+//          └──── all three paths ─────────────►
 //                                   prometheus.remote_write "mimir"
 //                                             │
 //                                             ▼
 //                                   Mimir (http://mimir:9009/api/v1/push)
 //
+// Blackbox probe modules
+// ──────────────────────
+//   tcp_connect   — plain TCP dial; confirms the broker port is reachable.
+//                   Works today (PLAINTEXT listeners).
+//                   Key metrics: probe_success, probe_duration_seconds
+//
+//   tcp_tls       — TCP dial + TLS handshake; reports certificate expiry.
+//                   Activate once you add SSL:// listeners to the brokers.
+//                   Key metrics: probe_success,
+//                                probe_ssl_earliest_cert_expiry (Unix timestamp),
+//                                probe_ssl_last_chain_expiry,
+//                                probe_tls_version_info
+//
 // ==============================================================================
 
 // ------------------------------------------------------------------------------
-// 1. Scrape broker JMX metrics (three separate /metrics endpoints on port 7071)
+// 1. Broker JMX metrics (three /metrics endpoints on port 7071)
 // ------------------------------------------------------------------------------
 prometheus.scrape "kafka_jmx" {
   targets = [
@@ -48,7 +58,6 @@ prometheus.scrape "kafka_jmx" {
   forward_to = [prometheus.relabel.kafka_jmx.receiver]
 }
 
-// Add a cluster label to every broker JMX metric.
 prometheus.relabel "kafka_jmx" {
   forward_to = [prometheus.remote_write.mimir.receiver]
 
@@ -64,30 +73,23 @@ prometheus.relabel "kafka_jmx" {
 }
 
 // ------------------------------------------------------------------------------
-// 2. Embedded kafka_exporter — consumer group lag + topic/partition offsets
-//    This replaces the standalone danielqsj/kafka-exporter container.
-//    Uses the INTERNAL listener so all three brokers are reachable within the
-//    Docker network.
+// 2. Consumer group lag (embedded kafka_exporter)
 // ------------------------------------------------------------------------------
 prometheus.exporter.kafka "lag" {
-  kafka_uris            = ["kafka1:29092", "kafka2:29092", "kafka3:29092"]
-  kafka_version         = "3.0.0"
-  kafka_cluster_name    = "local"
+  kafka_uris         = ["kafka1:29092", "kafka2:29092", "kafka3:29092"]
+  kafka_version      = "3.0.0"
+  kafka_cluster_name = "local"
 
-  // When kafka_uris has more than one entry, instance must be set explicitly.
-  // (Alloy cannot auto-derive a single instance label from multiple brokers.)
-  instance              = "kafka-cluster-local"
+  // Required when kafka_uris has more than one entry.
+  instance = "kafka-cluster-local"
 
-  // Monitor all consumer groups and topics.
-  groups_filter_regex   = ".*"
-  groups_exclude_regex  = "^$"
-  topics_filter_regex   = ".*"
-  topics_exclude_regex  = "^$"
+  groups_filter_regex  = ".*"
+  groups_exclude_regex = "^$"
+  topics_filter_regex  = ".*"
+  topics_exclude_regex = "^$"
 
   metadata_refresh_interval = "1m"
-
-  // Disable per-scrape concurrency on small clusters to reduce broker load.
-  allow_concurrency = false
+  allow_concurrency         = false
 }
 
 prometheus.scrape "kafka_lag" {
@@ -98,7 +100,6 @@ prometheus.scrape "kafka_lag" {
   forward_to = [prometheus.relabel.kafka_lag.receiver]
 }
 
-// Add cluster + job labels to consumer lag metrics.
 prometheus.relabel "kafka_lag" {
   forward_to = [prometheus.remote_write.mimir.receiver]
 
@@ -114,14 +115,156 @@ prometheus.relabel "kafka_lag" {
 }
 
 // ------------------------------------------------------------------------------
-// 3. Remote-write everything to Mimir
-//    Mimir's remote_write endpoint is the standard Prometheus-compatible path.
+// 3. Blackbox probes — TCP connectivity + TLS certificate checks
+//
+// Two modules are defined inline:
+//
+//   tcp_connect
+//     Prober : tcp
+//     Probes the EXTERNAL listener ports (9092 / 9094 / 9096) on the host.
+//     Confirms the broker socket is accepting connections.
+//     No TLS — works with the current PLAINTEXT setup.
+//     Use this for basic up/down alerting.
+//
+//   tcp_tls
+//     Prober : tcp
+//     Performs a full TLS handshake and reads certificate metadata.
+//     Yields probe_ssl_earliest_cert_expiry (seconds since epoch) so you
+//     can alert on certificates expiring within N days:
+//       (probe_ssl_earliest_cert_expiry - time()) / 86400 < 30
+//     Switch the broker targets to the SSL listener ports once TLS is enabled.
+//
+// Target addresses use the INTERNAL Docker network names (kafka1:29092 etc.)
+// so Alloy can reach them without going through host-mapped ports.
+// ------------------------------------------------------------------------------
+prometheus.exporter.blackbox "kafka_cert" {
+  // Inline blackbox_exporter module config (YAML as string).
+  config = `
+modules:
+  tcp_connect:
+    prober: tcp
+    timeout: 5s
+    tcp:
+      preferred_ip_protocol: ip4
+
+  tcp_tls:
+    prober: tcp
+    timeout: 9s
+    tcp:
+      preferred_ip_protocol: ip4
+      tls: true
+      tls_config:
+        # Set insecure_skip_verify: false in production and supply CA cert.
+        insecure_skip_verify: true
+`
+
+  // tcp_connect probes — one per broker INTERNAL address.
+  // Switch to SSL ports (e.g. kafka1:9093) when TLS listeners are enabled.
+  target {
+    name    = "kafka1-tcp"
+    address = "kafka1:29092"
+    module  = "tcp_connect"
+    labels  = {
+      "broker"  = "kafka1",
+      "cluster" = "local",
+    }
+  }
+
+  target {
+    name    = "kafka2-tcp"
+    address = "kafka2:29092"
+    module  = "tcp_connect"
+    labels  = {
+      "broker"  = "kafka2",
+      "cluster" = "local",
+    }
+  }
+
+  target {
+    name    = "kafka3-tcp"
+    address = "kafka3:29092"
+    module  = "tcp_connect"
+    labels  = {
+      "broker"  = "kafka3",
+      "cluster" = "local",
+    }
+  }
+
+  // tcp_tls probes — uncomment and point at your SSL listener ports once
+  // TLS is enabled on the brokers (e.g. kafka1:9093 for SSL).
+  // These yield probe_ssl_earliest_cert_expiry and probe_tls_version_info.
+  //
+  // target {
+  //   name    = "kafka1-tls"
+  //   address = "kafka1:9093"
+  //   module  = "tcp_tls"
+  //   labels  = {
+  //     "broker"  = "kafka1",
+  //     "cluster" = "local",
+  //   }
+  // }
+  //
+  // target {
+  //   name    = "kafka2-tls"
+  //   address = "kafka2:9093"
+  //   module  = "tcp_tls"
+  //   labels  = {
+  //     "broker"  = "kafka2",
+  //     "cluster" = "local",
+  //   }
+  // }
+  //
+  // target {
+  //   name    = "kafka3-tls"
+  //   address = "kafka3:9093"
+  //   module  = "tcp_tls"
+  //   labels  = {
+  //     "broker"  = "kafka3",
+  //     "cluster" = "local",
+  //   }
+  // }
+}
+
+// Rewrite instance label to the actual target address so dashboards show
+// "kafka1:29092" instead of the Alloy in-memory address.
+discovery.relabel "kafka_cert" {
+  targets = prometheus.exporter.blackbox.kafka_cert.targets
+
+  rule {
+    source_labels = ["__param_target"]
+    target_label  = "instance"
+  }
+}
+
+prometheus.scrape "kafka_cert" {
+  targets         = discovery.relabel.kafka_cert.output
+  scrape_interval = "60s"
+  scrape_timeout  = "9s"
+
+  forward_to = [prometheus.relabel.kafka_cert.receiver]
+}
+
+prometheus.relabel "kafka_cert" {
+  forward_to = [prometheus.remote_write.mimir.receiver]
+
+  rule {
+    target_label = "cluster"
+    replacement  = "local"
+  }
+
+  rule {
+    target_label = "job"
+    replacement  = "kafka-blackbox"
+  }
+}
+
+// ------------------------------------------------------------------------------
+// 4. Remote-write all metrics to Mimir
 // ------------------------------------------------------------------------------
 prometheus.remote_write "mimir" {
   endpoint {
     url = "http://mimir:9009/api/v1/push"
 
-    // Queue settings — tune for throughput vs. memory trade-off.
     queue_config {
       max_samples_per_send = 2000
       batch_send_deadline  = "5s"

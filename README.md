@@ -25,7 +25,9 @@ with full observability via **Grafana Alloy → Mimir → Grafana**.
                KRaft Raft quorum (:9093 each)
                JMX exporter     (:7071 each) ◄─┐
                                                 │  Grafana Alloy
-               prometheus.exporter.kafka    ◄───┘  (embedded)
+               prometheus.exporter.kafka    ◄───┤  (embedded)
+                                                │
+               prometheus.exporter.blackbox ◄───┘  TCP + TLS probes
                           │
                           ▼
                    Grafana Mimir :9009
@@ -47,15 +49,20 @@ Alloy prometheus.exporter.kafka "lag"  (embedded kafka_exporter)
         └── reads __consumer_offsets topic
               └── consumer group lag per partition  every 15s
 
-Both → prometheus.remote_write → Mimir → Grafana
+Alloy prometheus.exporter.blackbox "kafka_cert"  (embedded blackbox_exporter)
+  └── TCP probe each broker (kafka1:29092, kafka2:29092, kafka3:29092)
+        └── port reachability + (optional) TLS cert expiry  every 60s
+
+All three → prometheus.remote_write → Mimir → Grafana
 ```
 
-**Two collection paths are needed** — they cover different layers:
+**Three collection paths cover different layers:**
 
-| Source | What it sees | Alloy component |
-|---|---|---|
-| JMX agent (inside each broker JVM) | Broker internals: request rates, ISR, log sizes, GC, JVM heap | `prometheus.scrape "kafka_jmx"` |
-| Embedded kafka_exporter | Consumer group lag, committed offsets, topic partition offsets | `prometheus.exporter.kafka "lag"` |
+| Source | What it sees | Alloy component | job label |
+|---|---|---|---|
+| JMX agent (inside each broker JVM) | Broker internals: request rates, ISR, log sizes, GC, JVM heap | `prometheus.scrape "kafka_jmx"` | `kafka-jmx` |
+| Embedded kafka_exporter | Consumer group lag, committed offsets, topic partition offsets | `prometheus.exporter.kafka "lag"` | `kafka-consumer-lag` |
+| Embedded blackbox_exporter | TCP port reachability; TLS certificate expiry (when TLS enabled) | `prometheus.exporter.blackbox "kafka_cert"` | `kafka-blackbox` |
 
 ## Prerequisites
 
@@ -102,7 +109,7 @@ Steps: Grafana → Dashboards → Import → enter ID → select **Mimir** datas
 ### Check Alloy component health
 
 ```bash
-# All 6 components should show "healthy"
+# All components should show "healthy" — open the graph UI
 open http://localhost:12345
 ```
 
@@ -128,9 +135,13 @@ curl -sG 'http://localhost:9009/prometheus/api/v1/query' \
 curl -sG 'http://localhost:9009/prometheus/api/v1/query' \
   --data-urlencode 'query=sum(kafka_consumergroup_uncommitted_offsets) by (consumergroup, topic)'
 
-# List all metric names from the lag exporter
+# Blackbox probe success (1 = port open, 0 = unreachable)
+curl -sG 'http://localhost:9009/prometheus/api/v1/query' \
+  --data-urlencode 'query=probe_success{job="kafka-blackbox"}'
+
+# List all metric names from the blackbox exporter
 curl -sG 'http://localhost:9009/prometheus/api/v1/label/__name__/values' \
-  --data-urlencode 'match[]={job="kafka-consumer-lag"}'
+  --data-urlencode 'match[]={job="kafka-blackbox"}'
 ```
 
 ### Key metrics reference
@@ -162,6 +173,28 @@ curl -sG 'http://localhost:9009/prometheus/api/v1/label/__name__/values' \
 
 > **Consumer lag metrics only appear once a named consumer group has committed
 > at least one offset.** Anonymous consumers (no `--group` flag) do not appear.
+
+**Blackbox probe metrics** — job=`kafka-blackbox`, sourced from embedded blackbox_exporter:
+
+| PromQL | What it shows |
+|---|---|
+| `probe_success{job="kafka-blackbox"}` | `1` = TCP port open, `0` = unreachable |
+| `probe_duration_seconds{job="kafka-blackbox"}` | TCP connect latency per broker |
+| `probe_ssl_earliest_cert_expiry{job="kafka-blackbox"}` | Unix timestamp of the nearest expiring cert _(TLS only)_ |
+| `probe_ssl_last_chain_expiry{job="kafka-blackbox"}` | Expiry of the last cert in the chain _(TLS only)_ |
+| `probe_tls_version_info{job="kafka-blackbox"}` | Negotiated TLS version _(TLS only)_ |
+
+**Certificate expiry alert expression** (days until expiry, once TLS is enabled):
+
+```promql
+(probe_ssl_earliest_cert_expiry{job="kafka-blackbox"} - time()) / 86400 < 30
+```
+
+> **TCP vs TLS probes:**
+> - `tcp_connect` module — used today (PLAINTEXT listeners). Checks port reachability only.
+> - `tcp_tls` module — activates TLS cert checks. The targets are defined but **commented out**
+>   in `alloy/config.alloy`. Uncomment and point them at your SSL listener ports once TLS
+>   is enabled on the brokers.
 
 ## Kafka Operations
 
@@ -270,7 +303,7 @@ kafka-metrics/
 │   └── jmx_prometheus_javaagent-1.5.0.jar   # Downloaded by 'make download-jmx-exporter'
 │
 ├── alloy/
-│   └── config.alloy                # Alloy pipeline: scrape JMX + kafka_exporter → Mimir
+│   └── config.alloy                # Alloy pipeline: JMX + kafka_exporter + blackbox → Mimir
 │
 ├── mimir/
 │   └── mimir.yml                   # Mimir monolithic config (filesystem storage)
@@ -297,7 +330,7 @@ make clean   # Stop + delete all volumes + JMX exporter JAR
 
 Before using this setup beyond local development:
 
-- [ ] **TLS encryption** — add `SSL://` listeners with keystores/truststores
+- [ ] **TLS encryption** — add `SSL://` listeners with keystores/truststores; then uncomment the `tcp_tls` blackbox targets in `alloy/config.alloy` to enable cert expiry monitoring
 - [ ] **SASL authentication** — SCRAM-SHA-512 or mTLS per client
 - [ ] **ACLs** — restrict which clients can read/write which topics
 - [ ] **Separate controller nodes** — dedicate 3 nodes as controllers, scale brokers independently
